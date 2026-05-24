@@ -10,6 +10,7 @@ from collections import defaultdict
 from io import BytesIO
 import re
 import uuid
+import zipfile
 
 # ===========================
 # 常數定義
@@ -74,6 +75,39 @@ REQUIRED_3H_VALID = [['7','8','9']]
 
 
 # ===========================
+# ★ 老師姓名工具函式
+# ===========================
+
+def normalize_teacher_name(name: str) -> str:
+    """
+    移除老師姓名後括號內容。
+    例如：'OOO(資科聘)' → 'OOO'
+          'XXX（兼任）'  → 'XXX'
+    """
+    if not name:
+        return name
+    return re.sub(r'[（(][^）)]*[）)]', '', name).strip()
+
+
+def parse_multi_teacher(teacher_str: str):
+    """
+    解析多老師兼課格式，例如 '"OOO2 XXX1"' → [('OOO', 2), ('XXX', 1)]
+    格式規則：姓名後緊接數字代表該老師負責的學時數。
+    若不符合多老師格式（少於兩位老師），回傳 None。
+    """
+    if not teacher_str:
+        return None
+    # 移除可能包裹的引號（全形 "" 或半形 ""）
+    cleaned = teacher_str.strip().strip('"').strip('\u201c').strip('\u201d')
+    matches = re.findall(r'([^\d\s]+?)(\d+)', cleaned)
+    if len(matches) >= 2:
+        result = [(m[0].strip(), int(m[1])) for m in matches if m[0].strip()]
+        if len(result) >= 2:
+            return result
+    return None
+
+
+# ===========================
 # 教師可用時間
 # ===========================
 def _parse_teacher_df(df, teacher_name):
@@ -86,7 +120,8 @@ def _parse_teacher_df(df, teacher_name):
     if period_col is None and len(df.columns) > 0:
         period_col = df.columns[0]
 
-    for day in ['一', '二', '三', '四', '五']:
+    # ★ 修正：加入 '六' 以支援碩專班星期六時段
+    for day in ['一', '二', '三', '四', '五', '六']:
         day_col = None
         for col in df.columns:
             if str(col).strip() == day:
@@ -103,6 +138,8 @@ def _parse_teacher_df(df, teacher_name):
                 p_str = str(period).strip()
                 if p_str.upper() == 'E':
                     period_key = 'E'
+                elif p_str.upper() in ('A', 'B', 'C', 'D'):
+                    period_key = p_str.upper()
                 elif '.' in p_str:
                     period_key = str(int(float(p_str)))
                 else:
@@ -123,6 +160,55 @@ def _parse_teacher_df(df, teacher_name):
     return teacher_slots, blocked
 
 
+def _sem_suffix_parse(name_stem: str):
+    """
+    解析檔名 stem 中的學期後綴。
+    回傳 (teacher_name, semester_key)
+      semester_key = 'upper' | 'lower' | None（無後綴）
+    """
+    for suffix, key in [('_上學期', 'upper'), ('_下學期', 'lower'),
+                         ('_上学期', 'upper'), ('_下学期', 'lower')]:
+        if name_stem.endswith(suffix):
+            return name_stem[:-len(suffix)].strip(), key
+    return name_stem.strip(), None
+
+
+def _merge_sem_slots(availability, teacher_name, slots, sem_key, log_label, logs):
+    """
+    將 slots 合併進 availability[teacher_name]。
+    - sem_key=None  → 整學年（直接存 {day:{period:bool}}，向下相容）
+    - sem_key=upper/lower → 學期別（存 {'upper':…, 'lower':…}）
+    """
+    blocked = sum(1 for d in slots for p, ok in slots[d].items() if not ok)
+    sem_label = {'upper': '上學期', 'lower': '下學期', None: ''}[sem_key]
+
+    if sem_key is None:
+        existing = availability.get(teacher_name, {})
+        if 'upper' in existing or 'lower' in existing:
+            for k in ('upper', 'lower'):
+                if k not in existing:
+                    existing[k] = slots
+            availability[teacher_name] = existing
+        else:
+            availability[teacher_name] = slots
+    else:
+        existing = availability.get(teacher_name, {})
+        if existing and 'upper' not in existing and 'lower' not in existing:
+            old_slots = existing
+            existing = {}
+            for k in ('upper', 'lower'):
+                if k not in existing:
+                    existing[k] = old_slots
+        existing[sem_key] = slots
+        availability[teacher_name] = existing
+
+    sem_str = f'（{sem_label}）' if sem_label else ''
+    if blocked:
+        logs.append(f'✓ {teacher_name}{sem_str}（{log_label}）：{blocked} 個不可用時段')
+    else:
+        logs.append(f'✓ {teacher_name}{sem_str}（{log_label}）：所有時段可用')
+
+
 def load_teacher_availability(teacher_files):
     import chardet
     availability = {}
@@ -139,26 +225,22 @@ def load_teacher_availability(teacher_files):
                 sheets = xl.sheet_names
 
                 if len(sheets) == 1:
-                    teacher_name = fname.rsplit('.', 1)[0].strip()
+                    stem = fname.rsplit('.', 1)[0]
+                    teacher_name, sem_key = _sem_suffix_parse(stem)
                     df = pd.read_excel(tf, sheet_name=sheets[0])
-                    teacher_slots, blocked = _parse_teacher_df(df, teacher_name)
-                    availability[teacher_name] = teacher_slots
-                    if blocked:
-                        logs.append(f'✓ {teacher_name}（Excel）：{blocked} 個不可用時段')
-                    else:
-                        logs.append(f'✓ {teacher_name}（Excel）：所有時段可用')
+                    slots, _ = _parse_teacher_df(df, teacher_name)
+                    _merge_sem_slots(availability, teacher_name, slots, sem_key, 'Excel', logs)
                 else:
                     for sheet_name in sheets:
-                        teacher_name = str(sheet_name).strip()
+                        stem = str(sheet_name).strip()
+                        teacher_name, sem_key = _sem_suffix_parse(stem)
                         df = pd.read_excel(tf, sheet_name=sheet_name)
-                        teacher_slots, blocked = _parse_teacher_df(df, teacher_name)
-                        availability[teacher_name] = teacher_slots
-                        if blocked:
-                            logs.append(f'✓ {teacher_name}（{fname} / {sheet_name}）：{blocked} 個不可用時段')
-                        else:
-                            logs.append(f'✓ {teacher_name}（{fname} / {sheet_name}）：所有時段可用')
+                        slots, _ = _parse_teacher_df(df, teacher_name)
+                        _merge_sem_slots(availability, teacher_name, slots, sem_key,
+                                         f'{fname}/{sheet_name}', logs)
             else:
-                teacher_name = fname.rsplit('.', 1)[0].strip()
+                stem = fname.rsplit('.', 1)[0]
+                teacher_name, sem_key = _sem_suffix_parse(stem)
                 raw = tf.read(); tf.seek(0)
                 detected = chardet.detect(raw).get('encoding', 'utf-8') or 'utf-8'
                 encodings = [detected, 'utf-8-sig', 'utf-8', 'big5', 'cp950', 'gbk', 'latin1']
@@ -175,12 +257,8 @@ def load_teacher_availability(teacher_files):
                     logs.append(f'⚠️ 無法讀取 {fname}')
                     continue
 
-                teacher_slots, blocked = _parse_teacher_df(df, teacher_name)
-                availability[teacher_name] = teacher_slots
-                if blocked:
-                    logs.append(f'✓ {teacher_name}（CSV）：{blocked} 個不可用時段')
-                else:
-                    logs.append(f'✓ {teacher_name}（CSV）：所有時段可用')
+                slots, _ = _parse_teacher_df(df, teacher_name)
+                _merge_sem_slots(availability, teacher_name, slots, sem_key, 'CSV', logs)
 
         except Exception as e:
             logs.append(f'⚠️ {fname} 讀取失敗：{e}')
@@ -188,18 +266,46 @@ def load_teacher_availability(teacher_files):
     return availability, logs
 
 
-def teacher_is_available(teacher_name, day, periods, teacher_availability):
+def teacher_is_available(teacher_name, day, periods, teacher_availability, semester=None):
+    """
+    查詢教師在指定日期/節次是否可排課。
+    - 先正規化姓名（移除括號）
+    - 支援學期別查詢：若 availability 存有 upper/lower 學期資料，
+      依傳入的 semester 查對應學期；未傳 semester 時取兩學期交集（皆可用才算可用）
+    - 向下相容舊格式（整學年單一 dict）
+    - 支援星期六（碩專班）
+    """
     if not teacher_name or teacher_name in ('', '無', 'nan'):
         return True
-    avail = teacher_availability.get(teacher_name)
+    normalized = normalize_teacher_name(teacher_name)
+    avail = teacher_availability.get(normalized) or teacher_availability.get(teacher_name)
     if not avail:
         return True
-    day_slots = avail.get(day)
-    if not day_slots:
-        return True
+
+    # ── 判斷是否為學期別格式 ─────────────────────────────────────────────
+    is_semester_aware = ('upper' in avail or 'lower' in avail)
+
+    if is_semester_aware:
+        if semester:
+            day_slots = avail.get(semester, {}).get(day)
+        else:
+            for sem_key in ('upper', 'lower'):
+                ds = avail.get(sem_key, {}).get(day)
+                if ds:
+                    for p in periods:
+                        if not ds.get(str(p), True):
+                            return False
+            return True
+        if not day_slots:
+            return True
+    else:
+        # 整學年格式（舊格式向下相容）
+        day_slots = avail.get(day)
+        if not day_slots:
+            return True
+
     for p in periods:
-        p_key = str(p)
-        if not day_slots.get(p_key, True):
+        if not day_slots.get(str(p), True):
             return False
     return True
 
@@ -276,6 +382,9 @@ def read_course_excel(uploaded_file):
             if code:
                 current_code = code
 
+            teacher_raw = get(8)
+            multi_teacher = parse_multi_teacher(teacher_raw) if teacher_raw else None
+
             entry = {
                 'id': str(uuid.uuid4()),
                 'class_name': current_class,
@@ -286,7 +395,8 @@ def read_course_excel(uploaded_file):
                 'credits_lower': get_num(5),
                 'hours_upper': get_num(6),
                 'hours_lower': get_num(7),
-                'teacher': get(8),
+                'teacher': teacher_raw,
+                'multi_teacher': multi_teacher,
                 'combined': get(9),
                 'notes': get(10),
                 'course_type': get(11),
@@ -331,6 +441,9 @@ def parse_time_annotation(time_str):
     s = time_str.strip()
     if '不須排課' in s:
         return {'skip': True}
+
+    if '不拆分' in s:
+        return {'no_split': True}
 
     parts = [p.strip() for p in s.split(',')]
     if len(parts) < 2:
@@ -504,6 +617,53 @@ def preprocess_3credit_required_courses(entries):
                 continue
 
             if is_3cr_required_bachelor and hours == 3:
+
+                # ── 不拆分模式 ────────────────────────────────────────────
+                is_no_split = '不拆分' in str(entry.get('time_annotation') or '')
+
+                if is_no_split:
+                    if companion:
+                        unit_main_3h = {
+                            **entry,
+                            'id': str(uuid.uuid4()),
+                            'semester': sem,
+                            'sched_hours': 3,
+                            'week': 'all',
+                            'split_role': 'main_3h',
+                            'split_group': entry['id'] + '_' + sem + '_m2',
+                            'method': 2,
+                            'day': None, 'periods': None, 'assigned_week': None,
+                        }
+                        unit_tutor2 = {
+                            **companion,
+                            'id': str(uuid.uuid4()),
+                            'class_name': entry['class_name'],
+                            'semester': sem,
+                            'sched_hours': 2,
+                            'week': 'flex',
+                            'split_role': 'tutor_3h_method2',
+                            'split_group': entry['id'] + '_' + sem + '_m2',
+                            'method': 2,
+                            'day': None, 'periods': None, 'assigned_week': None,
+                        }
+                        processed += [unit_main_3h, unit_tutor2]
+                        skip_ids.add(companion['id'])
+                    else:
+                        unit = {
+                            **entry,
+                            'id': str(uuid.uuid4()),
+                            'semester': sem,
+                            'sched_hours': 3,
+                            'week': 'all',
+                            'split_role': 'main_3h_no_tutor',
+                            'split_group': entry['id'] + '_' + sem,
+                            'method': 1,
+                            'day': None, 'periods': None, 'assigned_week': None,
+                        }
+                        processed.append(unit)
+                    continue
+
+                # ── 原本雙方法邏輯 ─────────────────────────────────────────
                 if companion:
                     comp_hours = companion.get(hours_key, 0)
 
@@ -636,6 +796,45 @@ def preprocess_3credit_required_courses(entries):
                                 'day': None, 'periods': None, 'assigned_week': None,
                             }
                             processed.append(unit)
+
+                    # ★ 多老師兼課 3 學分選修 → method=4 (2 all + 2 flex)
+                    elif (entry.get('multi_teacher')
+                          and hours == 3
+                          and entry['type'] == '選'):
+                        mt = entry['multi_teacher']
+                        mt_sorted = sorted(mt, key=lambda x: x[1], reverse=True)
+                        teacher_a, hours_a = mt_sorted[0]
+                        teacher_b, hours_b = mt_sorted[1]
+
+                        group_id = entry['id'] + '_' + sem + '_mt'
+                        unit_all = {
+                            **entry,
+                            'id': str(uuid.uuid4()),
+                            'semester': sem,
+                            'sched_hours': 2,
+                            'week': 'all',
+                            'teacher': teacher_a,
+                            'multi_teacher': None,
+                            'split_role': 'multi_all',
+                            'split_group': group_id,
+                            'method': 4,
+                            'day': None, 'periods': None, 'assigned_week': None,
+                        }
+                        unit_flex = {
+                            **entry,
+                            'id': str(uuid.uuid4()),
+                            'semester': sem,
+                            'sched_hours': 2,
+                            'week': 'flex',
+                            'teacher': teacher_b,
+                            'multi_teacher': None,
+                            'split_role': 'multi_flex',
+                            'split_group': group_id,
+                            'method': 4,
+                            'day': None, 'periods': None, 'assigned_week': None,
+                        }
+                        processed += [unit_all, unit_flex]
+
                     else:
                         unit = {
                             **entry,
@@ -665,7 +864,7 @@ def finalize_units(entries, raw_entries):
     fixed_or_skip_ids = set()
     for r in raw_entries:
         p = parse_time_annotation(r['time_annotation'])
-        if p is not None:
+        if p is not None and not p.get('no_split'):
             fixed_or_skip_ids.add(r['id'])
 
     for raw in raw_entries:
@@ -677,6 +876,9 @@ def finalize_units(entries, raw_entries):
             continue
 
         if parsed.get('skip'):
+            continue
+
+        if parsed.get('no_split'):
             continue
 
         has_any_hours = (raw.get('hours_upper', 0) > 0 or raw.get('hours_lower', 0) > 0)
@@ -740,9 +942,6 @@ class GreedyScheduler:
         self.teacher_availability = teacher_availability or {}
         self.schedule = []
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Fix5：教師衝突改為只在「同學期」內檢查，讓上下學期同老師可安排在相同時段
-    # ──────────────────────────────────────────────────────────────────────────
     def _has_conflict(self, new_unit, existing_units):
         nd, np_, nw, ns = (new_unit.get('day'), new_unit.get('periods'),
                            new_unit.get('assigned_week', 'all'), new_unit.get('semester'))
@@ -760,8 +959,6 @@ class GreedyScheduler:
             if not slots_conflict(nd, np_, nw, ed, ep, ew):
                 continue
 
-            # 班級衝突與教師衝突皆限定「同學期」
-            # （上下學期為時序不重疊的學期，同老師/同班在相同時段不構成實際衝突）
             if ns != es:
                 continue
 
@@ -770,17 +967,20 @@ class GreedyScheduler:
                 return True
 
             ex_teacher = ex.get('teacher', '')
-            if (new_teacher and ex_teacher and
+            new_t_norm = normalize_teacher_name(new_teacher) if new_teacher else ''
+            ex_t_norm  = normalize_teacher_name(ex_teacher)  if ex_teacher  else ''
+            if (new_t_norm and ex_t_norm and
                     new_teacher not in ['無', 'nan', ''] and
-                    ex_teacher not in ['無', 'nan', ''] and
-                    new_teacher == ex_teacher):
+                    ex_teacher  not in ['無', 'nan', ''] and
+                    new_t_norm == ex_t_norm):
                 return True
 
         return False
 
     def _teacher_ok(self, unit, day, periods):
         teacher = unit.get('teacher', '')
-        return teacher_is_available(teacher, day, periods, self.teacher_availability)
+        semester = unit.get('semester')  # 'upper' | 'lower' | None
+        return teacher_is_available(teacher, day, periods, self.teacher_availability, semester)
 
     def _try_assign_biweekly_pair(self, primary, companion, existing, exclude_78=False):
         candidates = get_candidate_slots(
@@ -822,15 +1022,7 @@ class GreedyScheduler:
                         upper_groups[k].append(role_slot)
         return upper_map, upper_groups
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Fix6：加入 scheduled_base_keys 參數，略過「落敗方法組」殘留 unit
-    # ──────────────────────────────────────────────────────────────────────────
     def _fill_biweekly_slots(self, schedule, assigned_ids, scheduled_base_keys=None):
-        """
-        隔週空槽填補（學士班專用）。
-        Fix6：若某 unit 的 split_group 的 base_key 已在 scheduled_base_keys 中，
-        代表對應的「另一種排法」已成功排課，跳過此 unit 避免兩種排法同時出現。
-        """
         if scheduled_base_keys is None:
             scheduled_base_keys = set()
 
@@ -850,12 +1042,10 @@ class GreedyScheduler:
         ]
 
         for u in unassigned:
-            # ── Fix6：略過「落敗方法組」的殘留 unit ──────────────────────────
             sg = u.get('split_group', u['id'])
             bk = sg[:-3] if sg.endswith('_m2') else sg
             if bk in scheduled_base_keys:
                 continue
-            # ─────────────────────────────────────────────────────────────────
 
             h = u.get('sched_hours', 0)
             if not (u['type'] == '必' or h == 1):
@@ -863,7 +1053,6 @@ class GreedyScheduler:
 
             exclude_78 = (h == 2 and u.get('method', 0) in (1, 2))
 
-            # Pass 1：找已存在的 odd/even 時段，把對向週次空位填入
             filled = False
             for (day, per_tuple, wk, sem), _ in list(occupied.items()):
                 if sem != u.get('semester'):
@@ -891,7 +1080,6 @@ class GreedyScheduler:
             if filled:
                 continue
 
-            # Pass 2：無配對機會，獨立排在任意 odd/even 空槽
             cands = get_candidate_slots(
                 h, u['degree'], u.get('course_type', ''),
                 u['type'] == '必', u.get('combined', ''),
@@ -912,7 +1100,8 @@ class GreedyScheduler:
         return schedule
 
     def _upper_days_for_course(self, cls, name, teacher, upper_groups):
-        preferred_roles = {'main_fixed', 'main_3h_no_tutor', 'main_3h', 'normal'}
+        preferred_roles = {'main_fixed', 'main_3h_no_tutor', 'main_3h', 'normal',
+                           'multi_all', 'multi_flex'}
         days = []
         for k in make_same_course_keys(cls, name, teacher):
             for slot in upper_groups.get(k, []):
@@ -927,7 +1116,6 @@ class GreedyScheduler:
 
         cls = unit['class_name']; name = unit['name']; teacher = unit.get('teacher', '')
 
-        # 1. Exact slot
         for k in make_same_course_keys(cls, name, teacher):
             if k in upper_map:
                 day, periods, week = upper_map[k]
@@ -935,7 +1123,6 @@ class GreedyScheduler:
                 if not self._has_conflict(test, schedule) and self._teacher_ok(unit, day, periods):
                     return dict(test) | {'bound_from_upper': True}
 
-        # 2. Same-day fallback
         pref_days = self._upper_days_for_course(cls, name, teacher, upper_groups)
         for pref_day in pref_days:
             candidates = get_candidate_slots(
@@ -968,7 +1155,6 @@ class GreedyScheduler:
                    next((u for u in group_units if 'tutor' not in u.get('split_role', '')),
                         group_units[0])
 
-        # 1. Exact role match
         bound_list = []
         ok = True
         for u in group_units:
@@ -978,6 +1164,8 @@ class GreedyScheduler:
                 for slot_tuple in upper_groups.get(k, []):
                     day, periods, week, role = slot_tuple
                     if role != target_role:
+                        continue
+                    if not self._teacher_ok(u, day, periods):
                         continue
                     test = {**u, 'day': day, 'periods': periods, 'assigned_week': week}
                     if not self._has_conflict(test, schedule + bound_list):
@@ -993,7 +1181,6 @@ class GreedyScheduler:
         if ok and bound_list:
             return bound_list
 
-        # 2. Same-day fallback
         pref_days = self._upper_days_for_course(
             main_rep['class_name'], main_rep['name'], main_rep.get('teacher', ''), upper_groups)
         if not pref_days:
@@ -1102,6 +1289,10 @@ class GreedyScheduler:
             assigned_ids = set()
             scheduled_base_keys = set()
             upper_method_map = {}
+            # (normalized_course_name, semester) -> method
+            # 確保同課程名稱不同班級使用相同拆分方式
+            # 例：資科一A 微積分 決定用 method=1，則資科一B/C 微積分也強制用 method=1
+            cross_class_method_map = {}
             eagerly_done_lower = set()
 
             upper_map = {}
@@ -1129,6 +1320,21 @@ class GreedyScheduler:
                             should_skip = True
                             break
                     if should_skip:
+                        continue
+
+                # ── 跨班級同課程名稱方法一致性檢查 ──────────────────────
+                # 若同課程名稱已有其他班級決定了排課方式，則本班級必須使用相同方式。
+                # key 為 (正規化課程名稱, 學期)，不含班級與老師，
+                # 因此不同老師教相同課程名稱也會被正確歸為同一組。
+                if method in (1, 2):
+                    _cc_main = next(
+                        (u for u in group_units
+                         if 'tutor' not in u.get('split_role', '')),
+                        group_units[0])
+                    _cc_key = (normalize_course_name(_cc_main.get('name', '')),
+                               group_units[0].get('semester', ''))
+                    if (_cc_key in cross_class_method_map
+                            and cross_class_method_map[_cc_key] != method):
                         continue
 
                 if method == 0:
@@ -1308,7 +1514,48 @@ class GreedyScheduler:
                                         assigned_ids.add(u['id'])
                                         break
 
-                # ── 成功排課後處理 ──
+                elif method == 4:
+                    all_u  = next((u for u in group_units if u.get('split_role') == 'multi_all'),  None)
+                    flex_u = next((u for u in group_units if u.get('split_role') == 'multi_flex'), None)
+
+                    if all_u and flex_u:
+                        all_entry = None
+                        for day, periods, _ in get_candidate_slots(
+                                all_u['sched_hours'], all_u['degree'],
+                                all_u.get('course_type', ''), False,
+                                all_u.get('combined', '')):
+                            if not self._teacher_ok(all_u, day, periods):
+                                continue
+                            test = {**all_u, 'day': day, 'periods': periods,
+                                    'assigned_week': 'all'}
+                            if not self._has_conflict(test, schedule):
+                                all_entry = dict(test)
+                                break
+
+                        if all_entry:
+                            schedule.append(all_entry)
+                            assigned_ids.add(all_u['id'])
+
+                            base_cands = get_candidate_slots(
+                                flex_u['sched_hours'], flex_u['degree'],
+                                flex_u.get('course_type', ''), False,
+                                flex_u.get('combined', ''))
+                            flex_cands = []
+                            for day2, periods2, _ in base_cands:
+                                flex_cands.append((day2, periods2, 'odd'))
+                                flex_cands.append((day2, periods2, 'even'))
+                            random.shuffle(flex_cands)
+
+                            for day2, periods2, week2 in flex_cands:
+                                if not self._teacher_ok(flex_u, day2, periods2):
+                                    continue
+                                test = {**flex_u, 'day': day2, 'periods': periods2,
+                                        'assigned_week': week2}
+                                if not self._has_conflict(test, schedule):
+                                    schedule.append(dict(test))
+                                    assigned_ids.add(flex_u['id'])
+                                    break
+
                 if all(u['id'] in assigned_ids for u in group_units):
                     scheduled_base_keys.add(base_key)
 
@@ -1319,6 +1566,18 @@ class GreedyScheduler:
                         for k in make_same_course_keys(
                                 main_u['class_name'], main_u['name'], main_u.get('teacher', '')):
                             upper_method_map.setdefault(k, method)
+
+                    # ── 跨班級課程方法記錄（上下學期皆適用）──────────────
+                    # 排課成功後，將本課程名稱對應的方法寫入 cross_class_method_map，
+                    # 讓後續其他班級的同名課程強制使用相同方法。
+                    if method in (1, 2):
+                        _cc_main = next(
+                            (u for u in group_units
+                             if 'tutor' not in u.get('split_role', '')),
+                            group_units[0])
+                        _cc_key = (normalize_course_name(_cc_main.get('name', '')),
+                                   group_units[0].get('semester', ''))
+                        cross_class_method_map.setdefault(_cc_key, method)
 
                     if group_units[0].get('semester') == 'upper':
                         upper_map, upper_groups = self._build_upper_map(schedule)
@@ -1354,7 +1613,6 @@ class GreedyScheduler:
                                     scheduled_base_keys.add(l_base)
                                     eagerly_done_lower.add(l_gid)
 
-            # Fix6：傳入 scheduled_base_keys，讓 _fill_biweekly_slots 略過落敗方法組
             schedule = self._fill_biweekly_slots(schedule, assigned_ids, scheduled_base_keys)
 
             scheduled_count = len([s for s in schedule if s.get('day') and not s.get('is_fixed')])
@@ -1373,7 +1631,10 @@ def normalize_course_name(name):
 
 
 def make_same_course_keys(cls, name, teacher):
+    t_norm = normalize_teacher_name(teacher) if teacher else teacher
     return [
+        (cls, normalize_course_name(name), t_norm),
+        (cls, name, t_norm),
         (cls, normalize_course_name(name), teacher),
         (cls, name, teacher),
     ]
@@ -1414,16 +1675,14 @@ HEADER_FILL    = PatternFill('solid', fgColor='1F4E79')
 DAY_FILL       = PatternFill('solid', fgColor='1F4E79')
 PERIOD_FILL    = PatternFill('solid', fgColor='FFFFFF')
 
-# ── 上/下學期欄位底色 ────────────────────────────────────────────────────
-UPPER_COL_FILL    = PatternFill('solid', fgColor='D6EBF7')   # 上學期：淺藍（有課/無課皆同）
-LOWER_COL_FILL    = PatternFill('solid', fgColor='FFFFFF')   # 下學期：白底（有課/無課皆同）
-UPPER_SUBHDR_FILL = PatternFill('solid', fgColor='4472C4')   # 上學期欄頭：中藍
-LOWER_SUBHDR_FILL = PatternFill('solid', fgColor='D9D9D9')   # 下學期欄頭：淺灰
+UPPER_COL_FILL    = PatternFill('solid', fgColor='D6EBF7')
+LOWER_COL_FILL    = PatternFill('solid', fgColor='FFFFFF')
+UPPER_SUBHDR_FILL = PatternFill('solid', fgColor='4472C4')
+LOWER_SUBHDR_FILL = PatternFill('solid', fgColor='D9D9D9')
 
-# ── 舊名保留（避免其他地方引用出錯）────────────────────────────────────
 UPPER_FILL          = UPPER_SUBHDR_FILL
 LOWER_FILL          = LOWER_SUBHDR_FILL
-FIXED_FILL          = UPPER_COL_FILL   # 固定課程跟隨學期色，不再特殊標色
+FIXED_FILL          = UPPER_COL_FILL
 REQUIRED_FILL       = UPPER_COL_FILL
 ELECTIVE_FILL       = UPPER_COL_FILL
 UPPER_ELECTIVE_FILL = UPPER_COL_FILL
@@ -1461,8 +1720,10 @@ def make_cell_text(unit):
     sem = unit.get('semester', '')
     sem_ch = '上' if sem == 'upper' else '下'
 
+    teacher_display = normalize_teacher_name(teacher) if teacher else teacher
+
     parts = [name]
-    teacher_line = f"{prefix}{cls_type}-{teacher}" if teacher else f"{prefix}{cls_type}"
+    teacher_line = f"{prefix}{cls_type}-{teacher_display}" if teacher_display else f"{prefix}{cls_type}"
     parts.append(teacher_line)
 
     period_str = ''.join(periods)
@@ -1539,7 +1800,6 @@ def _build_regular_sheet(ws, class_name, class_units):
             cell.alignment = Alignment(horizontal='center', vertical='center')
             cell.border = BORDER
 
-    # 上學期欄（偶數欄 2,4,6,8,10）預填淺藍、下學期欄（奇數欄 3,5,7,9,11）預填白底
     upper_cols = {2 + i*2 for i in range(5)}
     lower_cols  = {3 + i*2 for i in range(5)}
 
@@ -1579,9 +1839,6 @@ def _build_regular_sheet(ws, class_name, class_units):
         col = day_col_map[day][sem]
         start_r = period_row[first_p]
         end_r = period_row[periods[-1]] if periods[-1] in period_row else start_r
-        is_fixed = unit.get('is_fixed', False)
-        course_type = unit.get('type', '')
-        # 上學期一律淺藍、下學期一律白底，不因課程類型而異
         fill = UPPER_COL_FILL if sem == 'upper' else LOWER_COL_FILL
         text = make_cell_text(unit)
         key = (start_r, col)
@@ -1651,7 +1908,6 @@ def _build_pro_sheet(ws, class_name, class_units):
             cell.alignment = Alignment(horizontal='center', vertical='center')
             cell.border = BORDER
 
-    # 上學期欄（2, 4）預填淺藍、下學期欄（3, 5）預填白底
     pro_upper_cols = {2 + i*2 for i in range(2)}
     pro_lower_cols  = {3 + i*2 for i in range(2)}
 
@@ -1694,7 +1950,6 @@ def _build_pro_sheet(ws, class_name, class_units):
         col = day_col_map[day][sem]
         start_r = period_row[first_p]
         end_r = period_row[periods[-1]] if periods[-1] in period_row else start_r
-        # 上學期一律淺藍、下學期一律白底，不因課程類型而異
         fill = UPPER_COL_FILL if sem == 'upper' else LOWER_COL_FILL
         text = make_cell_text(unit)
         key = (start_r, col)
@@ -1734,7 +1989,6 @@ def compute_stats(schedule, all_class_names):
             d1, p1, w1, s1 = u1['day'], u1['periods'], u1.get('assigned_week','all'), u1['semester']
             d2, p2, w2, s2 = u2['day'], u2['periods'], u2.get('assigned_week','all'), u2['semester']
             if slots_conflict(d1, p1, w1, d2, p2, w2):
-                # Fix7：班級衝突與教師衝突皆限定同學期
                 if s1 != s2:
                     continue
                 c1 = set(u1.get('combined_classes',[u1['class_name']]))
@@ -1747,13 +2001,15 @@ def compute_stats(schedule, all_class_names):
                         '時間2': f"星期{d2} {''.join(p2)} {w2}",
                     })
                 t1, t2 = u1.get('teacher',''), u2.get('teacher','')
-                if t1 and t2 and t1 == t2 and t1 not in ['無','nan','']:
+                t1n = normalize_teacher_name(t1) if t1 else ''
+                t2n = normalize_teacher_name(t2) if t2 else ''
+                if t1n and t2n and t1n == t2n and t1 not in ['無','nan','']:
                     conflicts.append({'類型':'教師衝突',
                         '課程1': f"{u1['name']}({u1['class_name']})[{s1}]",
                         '時間1': f"星期{d1} {''.join(p1)} {w1}",
                         '課程2': f"{u2['name']}({u2['class_name']})[{s2}]",
                         '時間2': f"星期{d2} {''.join(p2)} {w2}",
-                        '教師': t1,
+                        '教師': t1n,
                     })
 
     return {
@@ -1762,6 +2018,218 @@ def compute_stats(schedule, all_class_names):
         'unscheduled': len(unscheduled),
         'conflicts': conflicts,
     }
+
+
+# ===========================
+# 教師個人課表產生
+# ===========================
+
+def _make_teacher_cell_text(unit):
+    """產生教師課表格內文字：課程名稱 / 班級-必選 / 週次"""
+    name     = unit.get('name', '')
+    cls      = unit.get('class_name', '')
+    cls_type = unit.get('type', '')
+    week     = unit.get('assigned_week', 'all')
+    periods  = unit.get('periods', [])
+    period_str = ''.join(periods)
+
+    if week == 'odd':
+        week_note = f'{period_str}單週'
+    elif week == 'even':
+        week_note = f'{period_str}雙週'
+    else:
+        week_note = period_str
+
+    return f'{name}\n{cls} {cls_type}\n{week_note}'
+
+
+def generate_teacher_workbook(teacher_name: str, units: list) -> Workbook:
+    """
+    為單一教師產生課表 Workbook。
+    - 自動偵測是否有碩專班課程（星期六 / 夜間節次），若有則加入對應欄列。
+    - 上學期用藍底，下學期用白底，格式與班級課表一致。
+    """
+    # ── 判斷需要哪些 days / periods ──────────────────────────────────────
+    has_sat     = any(u.get('day') == '六' for u in units)
+    has_evening = any(
+        any(p in EVENING_PERIODS for p in (u.get('periods') or []))
+        for u in units
+    )
+    has_pro = has_sat or has_evening
+
+    if has_pro:
+        days        = ['一', '二', '三', '四', '五', '六']
+        day_full    = {**WEEKDAY_FULL, '六': '星期六'}
+        all_periods = PERIODS + EVENING_PERIODS
+        p_times     = ALL_PERIOD_TIMES
+    else:
+        days        = list(WEEKDAYS)      # ['一'..'五']
+        day_full    = dict(WEEKDAY_FULL)
+        all_periods = list(PERIODS)
+        p_times     = dict(PERIOD_TIMES)
+
+    n_days = len(days)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = teacher_name[:31]
+
+    # ── 欄寬 ─────────────────────────────────────────────────────────────
+    ws.column_dimensions['A'].width = 13
+    for col_i in range(2, 2 + n_days * 2):
+        ws.column_dimensions[get_column_letter(col_i)].width = 20
+
+    # ── Row 1：教師姓名標題 ───────────────────────────────────────────────
+    TITLE_FILL = PatternFill('solid', fgColor='1F4E79')
+    ws.row_dimensions[1].height = 28
+    ws.merge_cells(start_row=1, start_column=1,
+                   end_row=1, end_column=1 + n_days * 2)
+    title_cell = ws.cell(1, 1, f'{teacher_name} 課程時間表')
+    title_cell.font      = Font(bold=True, color='FFFFFF', size=13)
+    title_cell.fill      = TITLE_FILL
+    title_cell.alignment = Alignment(horizontal='center', vertical='center')
+    title_cell.border    = BORDER
+
+    # ── Row 2：星期標頭 ───────────────────────────────────────────────────
+    ws.row_dimensions[2].height = 22
+    corner = ws.cell(2, 1, '節次\n時間')
+    corner.font      = Font(bold=True, color='FFFFFF', size=9)
+    corner.fill      = HEADER_FILL
+    corner.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    corner.border    = BORDER
+
+    DAY_HDR_FILL = PatternFill('solid', fgColor='2E75B6')
+    for i, day in enumerate(days):
+        col = 2 + i * 2
+        ws.merge_cells(start_row=2, start_column=col,
+                       end_row=2, end_column=col + 1)
+        c = ws.cell(2, col, day_full[day])
+        c.font      = Font(bold=True, color='FFFFFF', size=10)
+        c.fill      = DAY_HDR_FILL
+        c.alignment = Alignment(horizontal='center', vertical='center')
+        c.border    = BORDER
+        ws.cell(2, col + 1).border = BORDER
+
+    # ── Row 3：上學期 / 下學期 子標頭 ────────────────────────────────────
+    ws.row_dimensions[3].height = 16
+    ws.cell(3, 1).fill   = HEADER_FILL
+    ws.cell(3, 1).border = BORDER
+    for i in range(n_days):
+        for j, (label, sfill, fcolor) in enumerate([
+            ('上學期', UPPER_SUBHDR_FILL, 'FFFFFF'),
+            ('下學期', LOWER_SUBHDR_FILL, '444444'),
+        ]):
+            col = 2 + i * 2 + j
+            c = ws.cell(3, col, label)
+            c.font      = Font(bold=True, size=8, color=fcolor)
+            c.fill      = sfill
+            c.alignment = Alignment(horizontal='center', vertical='center')
+            c.border    = BORDER
+
+    upper_cols = {2 + i * 2     for i in range(n_days)}
+    lower_cols = {2 + i * 2 + 1 for i in range(n_days)}
+
+    # ── Rows 4+：節次列 ───────────────────────────────────────────────────
+    EVENING_PERIOD_FILL = PatternFill('solid', fgColor='C9B8E8')
+    period_row = {p: 4 + idx for idx, p in enumerate(all_periods)}
+
+    for p in all_periods:
+        row = period_row[p]
+        ws.row_dimensions[row].height = 58
+        is_eve = p in EVENING_PERIODS
+        label  = f'{p}節\n{p_times.get(p, "")}'
+        c = ws.cell(row, 1, label)
+        c.font      = Font(bold=True, size=8)
+        c.fill      = EVENING_PERIOD_FILL if is_eve else PERIOD_FILL
+        c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        c.border    = BORDER
+        for col in range(2, 2 + n_days * 2):
+            cell = ws.cell(row, col)
+            cell.fill      = UPPER_COL_FILL if col in upper_cols else LOWER_COL_FILL
+            cell.border    = BORDER
+            cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            cell.font      = Font(size=8)
+
+    # ── day → col mapping ────────────────────────────────────────────────
+    day_col_map = {
+        day: {'upper': 2 + i * 2, 'lower': 2 + i * 2 + 1}
+        for i, day in enumerate(days)
+    }
+
+    # ── 填入課程資料 ──────────────────────────────────────────────────────
+    cell_data = {}
+    for unit in units:
+        day = unit.get('day')
+        sem = unit.get('semester')
+        if not day or not sem or day not in day_col_map:
+            continue
+        periods = unit.get('periods') or []
+        if not periods:
+            continue
+        first_p = periods[0]
+        if first_p not in period_row:
+            continue
+        col     = day_col_map[day][sem]
+        start_r = period_row[first_p]
+        last_p  = periods[-1]
+        end_r   = period_row.get(last_p, start_r)
+        text    = _make_teacher_cell_text(unit)
+        key     = (start_r, col)
+        if key not in cell_data:
+            cell_data[key] = {'texts': [], 'end_row': end_r,
+                              'fill': UPPER_COL_FILL if sem == 'upper' else LOWER_COL_FILL}
+        cell_data[key]['texts'].append(text)
+        cell_data[key]['end_row'] = max(cell_data[key]['end_row'], end_r)
+
+    for (start_r, col), data in cell_data.items():
+        combined = '\n\n'.join(data['texts'])
+        end_r    = data['end_row']
+        c = ws.cell(start_r, col)
+        c.value     = combined
+        c.fill      = data['fill']
+        c.font      = Font(size=8)
+        c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        c.border    = BORDER
+        if end_r > start_r:
+            try:
+                ws.merge_cells(start_row=start_r, start_column=col,
+                               end_row=end_r, end_column=col)
+            except Exception:
+                pass
+
+    return wb
+
+
+def generate_all_teacher_zip(schedule: list) -> BytesIO:
+    """
+    將所有教師的個人課表打包成 ZIP（每位教師一個 .xlsx）。
+    回傳 BytesIO（ZIP 內容）。
+    """
+    # ── 依正規化教師姓名蒐集排課單元 ─────────────────────────────────────
+    teacher_units: dict[str, list] = defaultdict(list)
+    for unit in schedule:
+        if not unit.get('day') or not unit.get('periods'):
+            continue
+        teacher_raw = unit.get('teacher', '')
+        if not teacher_raw or teacher_raw in ('', '無', 'nan'):
+            continue
+        t_norm = normalize_teacher_name(teacher_raw)
+        if t_norm:
+            teacher_units[t_norm].append(unit)
+
+    zip_buf = BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for teacher_name, units in sorted(teacher_units.items()):
+            wb  = generate_teacher_workbook(teacher_name, units)
+            buf = BytesIO()
+            wb.save(buf)
+            buf.seek(0)
+            # 使用教師姓名作為檔名（去除 Windows 不允許的字元）
+            safe_name = re.sub(r'[\\/:*?"<>|]', '_', teacher_name)
+            zf.writestr(f'{safe_name}.xlsx', buf.read())
+
+    zip_buf.seek(0)
+    return zip_buf, len(teacher_units)
 
 
 # ===========================
@@ -1782,17 +2250,20 @@ def main():
         st.markdown('''
 **支援 CSV 或 Excel（.xlsx）**
 
-| 節次 | 一 | 二 | 三 | 四 | 五 |
-|------|----|----|----|----|-----|
-| 1 | 0 | | | | |
-| 2 | 0 | | | 0 | |
-| E | | | | | |
-| 5 | | | 0 | | |
+| 節次 | 一 | 二 | 三 | 四 | 五 | 六 |
+|------|----|----|----|----|-----|----|
+| 1 | 0 | | | | | 0 |
+| 2 | 0 | | | 0 | | |
+| E | | | | | | |
+| A | | | | | 0 | 0 |
+| B | | | | | | |
 
 - **0 或 ×** = 不可排課，**空白** = 可排課
-- **CSV**：一檔一位老師，檔名=姓名
+- **星期六欄位**：碩專班教師可填寫，支援日間節次（1-9）與夜間節次（A-D）
+- **CSV**：一檔一位老師，**檔名=姓名（不含括號）**
 - **Excel 單 sheet**：一檔一位老師，檔名=姓名
 - **Excel 多 sheet**：一檔多位老師，每個 sheet 名=姓名
+- 課程表老師欄如有括號（如 `OOO(資科聘)`），檔名只需 `OOO` 即可對應
         ''')
         st.markdown('---')
         st.header('⚠️ 排課規則說明')
@@ -1802,9 +2273,25 @@ def main():
         - `一,78,單` = 星期一 7-8 節 (單週)
         - `不須排課` = 略過
 
-        **3學分必修 (學士班)**:
+        **不拆分標注** (時間欄填寫 `不拆分`):
+        - 三學分必修強制只排 789 節，不產生備用拆分方法
+
+        **3學分必修 (學士班，未標注不拆分)**:
         - 法1: 2h固定(≠78節) + 2h隔週(≠78節，主/輔交替)
         - 法2: 3h連堂789節 + 輔導隔週
+
+        **跨班級拆分方式一致性**:
+        - 同課程名稱不同班級（如資科一A/B/C 微積分）會統一使用相同拆分方法
+        - 由第一個成功排課的班級決定方法，其餘班級自動跟隨
+
+        **多老師兼課選修** (老師欄格式如 `OOO2 XXX1`):
+        - 自動解析為 method=4：2+2 隔週
+        - 各老師分別對應其可用時間
+        - 優先安排在同一時段隔週互換
+
+        **碩專班**:
+        - 排課在星期五（夜間 A-D 節）或星期六（日間 1-9 + 夜間 A-D）
+        - 教師可用時間支援星期六，夜間節次 A/B/C/D 均可設定
 
         **合班 (AB合班)**:
         - 計算全年級各班衝突
@@ -1821,7 +2308,7 @@ def main():
         uploaded = st.file_uploader(
             '上傳課程表 (.xlsx)',
             type=['xlsx'],
-            help='格式同 AC503_課程表_xxx.xlsx'
+            help='格式請參考 examples/課程表_範例格式.xlsx'
         )
     with col_up2:
         st.subheader('🧑🏻‍🏫 教師可用時間 CSV（可多選）')
@@ -1830,9 +2317,10 @@ def main():
             type=['csv', 'xlsx', 'xls'],
             accept_multiple_files=True,
             help=(
-                'CSV：檔名=教師姓名，欄位：節次|一|二|三|四|五，0=不可排課\n'
+                'CSV：檔名=教師姓名（無需括號），欄位：節次|一|二|三|四|五|六，0=不可排課\n'
                 'Excel 單 sheet：檔名=教師姓名\n'
-                'Excel 多 sheet：每個 sheet 名稱=教師姓名（一檔涵蓋多位老師）'
+                'Excel 多 sheet：每個 sheet 名稱=教師姓名（一檔涵蓋多位老師）\n'
+                '碩專班老師可在「六」欄填寫星期六限制，夜間節次 A/B/C/D 亦支援'
             )
         )
 
@@ -1844,6 +2332,26 @@ def main():
         raw_entries = read_course_excel(uploaded)
 
     st.success(f'✅ 讀取完成：共 {len(raw_entries)} 筆課程資料')
+
+    # 顯示偵測到的多老師課程
+    multi_teacher_courses = [e for e in raw_entries if e.get('multi_teacher')]
+    if multi_teacher_courses:
+        with st.expander(f'👥 偵測到 {len(multi_teacher_courses)} 門多老師兼課課程'):
+            mt_preview = []
+            for e in multi_teacher_courses:
+                for sem in ['upper', 'lower']:
+                    h = e.get(f'hours_{sem}', 0)
+                    if h > 0:
+                        mt_preview.append({
+                            '班級': e['class_name'],
+                            '課程': e['name'],
+                            '學期': '上' if sem == 'upper' else '下',
+                            '老師原始': e['teacher'],
+                            '解析結果': str(e['multi_teacher']),
+                            '排課方式': 'method=4 (2+2隔週)' if h == 3 and e['type'] == '選' else '一般',
+                        })
+            if mt_preview:
+                st.dataframe(pd.DataFrame(mt_preview), use_container_width=True)
 
     with st.expander('📋 預覽課程資料 (前 30 筆)'):
         preview = [{k: v for k, v in e.items()
@@ -1916,13 +2424,39 @@ def main():
         stats = compute_stats(schedule, all_class_names)
         progress.progress(85)
 
-        status.text('📝 生成 Excel...')
+        status.text('📝 生成班級課表 Excel...')
         wb = generate_excel_output(schedule, all_class_names)
+        progress.progress(90)
+
+        status.text('🧑🏻‍🏫 生成教師個人課表...')
+        teacher_units_map = defaultdict(list)
+        for unit in schedule:
+            if not unit.get('day') or not unit.get('periods'):
+                continue
+            t_raw = unit.get('teacher', '')
+            if not t_raw or t_raw in ('', '無', 'nan'):
+                continue
+            t_norm = normalize_teacher_name(t_raw)
+            if t_norm:
+                teacher_units_map[t_norm].append(unit)
+        teacher_count = len(teacher_units_map)
         progress.progress(95)
 
-        buf = BytesIO()
-        wb.save(buf)
-        buf.seek(0)
+        status.text('📦 打包所有檔案...')
+        all_in_one_zip = BytesIO()
+        with zipfile.ZipFile(all_in_one_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+            class_buf = BytesIO()
+            wb.save(class_buf)
+            class_buf.seek(0)
+            zf.writestr('班級課表/排課時間_結果.xlsx', class_buf.read())
+            for t_name, t_units in sorted(teacher_units_map.items()):
+                t_wb  = generate_teacher_workbook(t_name, t_units)
+                t_buf = BytesIO()
+                t_wb.save(t_buf)
+                t_buf.seek(0)
+                safe = re.sub(r'[\\/:*?"<>|]', '_', t_name)
+                zf.writestr(f'教師課表/{safe}.xlsx', t_buf.read())
+        all_in_one_zip.seek(0)
         progress.progress(100)
         status.success('✅ 排課完成！')
 
@@ -1958,15 +2492,17 @@ def main():
         st.markdown('---')
         st.header('💾 下載結果')
         st.download_button(
-            label='📥 下載排課時間 Excel',
-            data=buf,
-            file_name='排課時間_結果.xlsx',
-            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            label=f'📦 一鍵下載全部結果 ZIP（班級課表 + {teacher_count} 位教師個人課表）',
+            data=all_in_one_zip,
+            file_name='排課結果_全部.zip',
+            mime='application/zip',
             use_container_width=True,
             type='primary',
         )
-
-        st.caption('💡 顏色說明：固定課程(黃) · 必修(藍) · 選修(白) · 上學期標頭(淡藍) · 下學期標頭(淡綠)')
+        st.caption(
+            '📂 ZIP 結構：班級課表/排課時間_結果.xlsx　＋　教師課表/<姓名>.xlsx × 每位老師\n'
+            '💡 顏色說明：上學期（淡藍底）· 下學期（白底）· 夜間節次（淡紫底）'
+        )
 
 
 if __name__ == '__main__':
