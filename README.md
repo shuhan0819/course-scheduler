@@ -1,4 +1,9 @@
-# 系辦排課工具
+# 系辦排課自動化工具
+### Automated Course Scheduling Tool for Department Administration
+
+![Python](https://img.shields.io/badge/Python-3.10+-blue)
+![Streamlit](https://img.shields.io/badge/Streamlit-1.x-red)
+![openpyxl](https://img.shields.io/badge/Excel-openpyxl-green)
 
 一套基於 Streamlit 的網頁排課輔助工具，供系所行政人員使用，能依據課程清單與教師可用時間，自動產生上下學期課表，並匯出 Excel 格式結果。
 
